@@ -392,9 +392,11 @@ def _close(a, b):
         return d == 1 and (len(a) != len(b) or _is_swap(a, b))
     if m <= 6:
         return d <= 1
-    if m <= 9:
-        return d <= 2
-    return d <= 3
+    if d <= 1:
+        return True
+    if a[0] != b[0]:
+        return False  # 2+ galtiyan aur pehla letter bhi alag (wonderland != borderland)
+    return d <= (2 if m <= 11 else 3)
 
 def _word_matches(qw, doc_tokens):
     """Query ka ek word doc ke kisi token se (galat spelling ke saath bhi) match kare."""
@@ -414,7 +416,7 @@ def _word_matches(qw, doc_tokens):
             return True
         ratio = fuzz.ratio(qw, dt)
         thr = 88 if long_ <= 4 else (80 if long_ <= 6 else 75)
-        if ratio >= thr:
+        if ratio >= thr and (qw[0] == dt[0] or ratio >= 90):
             return True
         sk_q, sk_d = _skeleton(qw), _skeleton(dt)
         if len(sk_q) >= 3 and sk_q == sk_d and qw[0] == dt[0] and ratio >= 55:
@@ -484,7 +486,13 @@ async def smart_db_search(client, query):
     all_docs = await client.movies.find({}).to_list(length=20000)
 
     # 1) Pehle bilkul sahi naam wale results; mil gaye to sirf wahi dikhao
-    matched = [d for d in all_docs if _exact_match(clean_q, d)]
+    #    (pehle poore naam ke saath, jaise "alice in wonderland", phir 'in/the' hata kar)
+    full_q = clean_name(query)
+    matched = []
+    if full_q and full_q != clean_q:
+        matched = [d for d in all_docs if _exact_match(full_q, d)]
+    if not matched:
+        matched = [d for d in all_docs if _exact_match(clean_q, d)]
     if matched:
         return matched
 
