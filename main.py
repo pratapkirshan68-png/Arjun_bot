@@ -1,4 +1,3 @@
-
 from pyrogram import enums
 import os
 import io
@@ -673,11 +672,26 @@ async def broadcast_cmd(client, msg):
     )
     await status.edit(report)
 
+@app.on_message(filters.chat(STORAGE_CHANNEL) & filters.text, group=5)
+async def remember_storage_channel(client, msg):
+    # Koi bhi message aate hi Pyrogram channel ko cache kar leta hai; yahan kuch karna nahi hai.
+    return
+
 @app.on_message(filters.command("fixsize") & filters.user(ADMIN_IDS))
 async def fixsize_cmd(client, msg):
     """Purani files ka size Storage Channel se DB me bharta hai. Use: /fixsize  (ya /fixsize 5000 = kitne message id tak)"""
     max_id = int(msg.command[1]) if len(msg.command) > 1 and msg.command[1].isdigit() else 20000
     status = await msg.reply("⏳ Purani files ka size nikal raha hu...")
+    # Bot restart ke baad Telegram channel ko "bhool" jata hai (Peer id invalid). Check karo.
+    try:
+        await client.get_messages(STORAGE_CHANNEL, [1])
+    except Exception as e:
+        if "Peer id invalid" in str(e) or "PEER_ID_INVALID" in str(e):
+            return await status.edit_text(
+                "⚠️ Bot ko abhi Storage Channel yaad nahi hai (restart ke baad aisa hota hai).\n\n"
+                "**Fix:** Storage Channel me koi bhi ek file/message bhejo (ya forward karo), "
+                "phir 10 second baad dobara `/fixsize` likho."
+            )
     updated = scanned = empty_batches = 0
     start = 1
     try:
@@ -1291,3 +1305,4 @@ async def start_bot():
 
 if __name__ == "__main__":
     asyncio.get_event_loop().run_until_complete(start_bot())
+
