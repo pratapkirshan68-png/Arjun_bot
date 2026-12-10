@@ -1,3 +1,4 @@
+
 from pyrogram import enums
 import os
 import io
@@ -93,7 +94,8 @@ class MovieBot(Client):
                 BotCommand("broadcast", "Sabhi users ko message bhejein (Admin)"),
                 BotCommand("ban", "User ko bot se ban karein (Admin)"),
                 BotCommand("unban", "User ko unban karein (Admin)"),
-                BotCommand("banlist", "Banned users ki list dekhein (Admin)")
+                BotCommand("banlist", "Banned users ki list dekhein (Admin)"),
+                BotCommand("fixsize", "Purani files ka size DB me bharein (Admin)")
             ])
             print("✅ Telegram Menu Commands Configured!")
         except Exception as e:
@@ -144,9 +146,20 @@ NOISE_WORDS = {
     "quality", "original", "version", "mujhe", "muje", "bhejo", "send", "a", "to"
 }
 
+def human_size(n):
+    try:
+        n = float(n)
+    except Exception:
+        return ""
+    if n <= 0:
+        return ""
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB"
+    return f"{n / 1024 ** 2:.0f} MB"
+
 def strip_noise(cq):
     """'ramayana full movie hindi dubbing' -> 'ramayana' (sirf tab jab koi asli naam bacha ho)."""
-    kept = [t for t in cq.split() if t not in NOISE_WORDS]
+    kept = [t for t in cq.split() if t not in NOISE_WORDS and not (len(t) == 1 and t.isalpha())]
     return " ".join(kept) if kept else cq
 
 async def notify_admins_about_request(client, user_name, user_id, user_mention, raw_query):
@@ -336,14 +349,68 @@ def _skeleton(word):
     w = re.sub(r'[aeiou]', '', w)
     return re.sub(r'(.)\1+', r'\1', w)
 
+def _norm_word(w):
+    """Hindi/English spelling variants ko ek jaisa banata hai: dhai=dai, raksasa=rakshasa, chaal=chal, pooja=puja"""
+    w = w.lower()
+    for a_, b_ in (("ph", "f"), ("sh", "s"), ("kh", "k"), ("gh", "g"), ("dh", "d"), ("bh", "b"), ("th", "t"),
+                   ("ch", "c"), ("oo", "u"), ("ee", "i"), ("aa", "a"), ("ou", "u"), ("w", "v"), ("z", "j"),
+                   ("q", "k"), ("y", "i")):
+        w = w.replace(a_, b_)
+    w = re.sub(r'(.)\1+', r'\1', w)
+    return w
+
+def _osa(a, b):
+    """Edit distance (insert/delete/substitute/transpose)."""
+    la, lb = len(a), len(b)
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+def _is_swap(a, b):
+    if len(a) != len(b):
+        return False
+    return any(a[:i] + a[i + 1] + a[i] + a[i + 2:] == b for i in range(len(a) - 1))
+
+def _close(a, b):
+    """Do words ek jaise hain (typo ke saath)? Chhote words me substitution allow nahi (hope != home)."""
+    if a == b:
+        return True
+    m = min(len(a), len(b))
+    if m < 3:
+        return False
+    d = _osa(a, b)
+    if m < 5:
+        # chhote words: sirf ek letter missing/extra ya do letters ki jagah badli (mrei = meri, jan = jaan)
+        return d == 1 and (len(a) != len(b) or _is_swap(a, b))
+    if m <= 6:
+        return d <= 1
+    if m <= 9:
+        return d <= 2
+    return d <= 3
+
 def _word_matches(qw, doc_tokens):
     """Query ka ek word doc ke kisi token se (galat spelling ke saath bhi) match kare."""
+    nq = _norm_word(qw)
     for dt in doc_tokens:
         if qw == dt:
             return True
+        nd = _norm_word(dt)
+        if len(nq) >= 3 and nq == nd:
+            return True
+        if _close(qw, dt) or _close(nq, nd):
+            return True
         short, long_ = min(len(qw), len(dt)), max(len(qw), len(dt))
         if short < 4:
-            continue  # chhote words (hop, the, war) sirf exact match
+            continue
         if (qw in dt or dt in qw) and long_ - short <= 2:
             return True
         ratio = fuzz.ratio(qw, dt)
@@ -358,8 +425,12 @@ def _word_matches(qw, doc_tokens):
     return False
 
 def _strip_brand(t):
-    """File names ke end me jo uploader ka branding hota hai ('pratap🇮🇳❤️', 'admin 🧑‍💼 pratap🇮🇳❤️') use hatao."""
-    return re.sub(r'(?i)(admin\W*)?pratap\s*[\U0001F1E6-\U0001F1FF]{2}\s*\u2764?\ufe0f?', ' ', str(t or ""))
+    """File name ke end ka uploader branding hatao: 'pratap🇮🇳❤️', 'admin 🧑‍💼 pratap🇮🇳❤️', 'pratap ❤️' waghera.
+    'pratap' ke baad emoji/symbol ho tabhi hatata hai, isliye 'Maharana Pratap 2012' safe rehta hai."""
+    t = str(t or "")
+    t = re.sub(r'(?i)(admin\W*)?pratap\s*[^\w\s.\-()\[\]]+\W*', ' ', t)
+    t = re.sub(r'(?i)\badmin\W*pratap\b', ' ', t)
+    return t
 
 def _doc_text(doc):
     txt = clean_name(_strip_brand(doc.get("title", ""))) + " " + clean_name(_strip_brand(doc.get("original_title", "")))
@@ -457,10 +528,13 @@ async def get_search_buttons(query, results, offset=0):
     for res in results[offset : offset + PAGE_SIZE]:
         db_id = str(res["_id"])
         db_title = res.get("original_title", res["title"])
-        display_name = db_title[:35] + "..." if len(db_title) > 35 else db_title
+        size_txt = human_size(res.get("file_size"))
+        size_tag = f"[{size_txt}] " if size_txt else ""
+        max_len = 35 - len(size_tag) if size_tag else 35
+        display_name = db_title[:max_len] + "..." if len(db_title) > max_len else db_title
         bot_url = f"https://t.me/{me.username}?start=file_{db_id}"
         final_link = await get_shortlink(bot_url)
-        btn_list.append([InlineKeyboardButton(f"🎬 {display_name}", url=final_link)])
+        btn_list.append([InlineKeyboardButton(f"🎬 {size_tag}{display_name}", url=final_link)])
         
     nav_btns = []
     if offset > 0:
@@ -598,6 +672,39 @@ async def broadcast_cmd(client, msg):
         f"❌ **Failed:** `{failed}`"
     )
     await status.edit(report)
+
+@app.on_message(filters.command("fixsize") & filters.user(ADMIN_IDS))
+async def fixsize_cmd(client, msg):
+    """Purani files ka size Storage Channel se DB me bharta hai. Use: /fixsize  (ya /fixsize 5000 = kitne message id tak)"""
+    max_id = int(msg.command[1]) if len(msg.command) > 1 and msg.command[1].isdigit() else 20000
+    status = await msg.reply("⏳ Purani files ka size nikal raha hu...")
+    updated = scanned = empty_batches = 0
+    start = 1
+    try:
+        while start <= max_id and empty_batches < 3:
+            ids = list(range(start, start + 200))
+            msgs = await client.get_messages(STORAGE_CHANNEL, ids)
+            found = False
+            for m in msgs:
+                if not m or getattr(m, "empty", False):
+                    continue
+                f = m.video or m.document
+                if not f:
+                    continue
+                found = True
+                scanned += 1
+                r = await client.movies.update_many(
+                    {"file_id": f.file_id, "file_size": {"$exists": False}},
+                    {"$set": {"file_size": f.file_size or 0}}
+                )
+                updated += r.modified_count
+            empty_batches = 0 if found else empty_batches + 1
+            start += 200
+            await asyncio.sleep(1)
+    except Exception as e:
+        return await status.edit_text(f"❌ Error: `{e}`\nScan hui files: {scanned}, update: {updated}")
+    left = await client.movies.count_documents({"file_size": {"$exists": False}})
+    await status.edit_text(f"✅ Ho gaya!\n📂 Scan hui files: {scanned}\n🔄 Size update hui: {updated}\n⚠️ Size baki: {left}")
 
 async def _resolve_target(client, msg):
     """Reply, user id ya @username se target user nikalta hai. Return: (user_id, reason)"""
@@ -1134,7 +1241,8 @@ async def add_to_db(client, msg):
         await client.movies.insert_one({
             "title": search_title,
             "original_title": raw_caption,
-            "file_id": file.file_id
+            "file_id": file.file_id,
+            "file_size": getattr(file, "file_size", 0) or 0
         })
 
     status_msg = await msg.reply_text(f"📁 File DB me Add ho gayi!\nClean Name: `{search_title}`")
