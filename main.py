@@ -11,6 +11,7 @@ from pyrogram import Client, filters, idle
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from pyrogram.errors import UserNotParticipant, UserIsBlocked, InputUserDeactivated
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
 from bson.objectid import ObjectId
 from aiohttp import web
 from urllib.parse import quote, unquote
@@ -62,6 +63,7 @@ class MovieBot(Client):
         self.requests = None
         self.users = None
         self.banned = None
+        self.leaves = None
 
     async def start(self):
         await super().start()
@@ -72,6 +74,7 @@ class MovieBot(Client):
             self.requests = db["movie_requests"]
             self.users = db["users"]
             self.banned = db["banned_users"]
+            self.leaves = db["leave_counts"]
             async for d in self.banned.find({}):
                 if d.get("user_id"):
                     BANNED_USERS.add(int(d["user_id"]))
@@ -727,6 +730,96 @@ async def fixsize_cmd(client, msg):
         return await status.edit_text(f"❌ Error: `{e}`\nScan hui files: {scanned}, update: {updated}")
     left = await client.movies.count_documents({"file_size": {"$exists": False}})
     await status.edit_text(f"✅ Ho gaya!\n📂 Scan hui files: {scanned}\n🔄 Size update hui: {updated}\n⚠️ Size baki: {left}")
+
+# ================= MEMBER LEAVE ALERT =================
+# Search Group / Main Channel se koi user nikle (khud leave kare ya remove/ban ho) to admins ko alert
+LEAVE_WATCH_CHATS = [c for c in (SEARCH_CHAT, FSUB_CHANNEL) if c not in (0, "0", "", None)]
+
+if LEAVE_WATCH_CHATS:
+    @app.on_chat_member_updated(filters.chat(LEAVE_WATCH_CHATS))
+    async def member_left_alert(client, update):
+        try:
+            old, new = update.old_chat_member, update.new_chat_member
+            if not old or not new:
+                return  # naya join hua hai, leave nahi
+            was_in = old.status in (
+                enums.ChatMemberStatus.MEMBER, enums.ChatMemberStatus.RESTRICTED,
+                enums.ChatMemberStatus.ADMINISTRATOR
+            )
+            now_out = new.status in (enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED)
+            if not (was_in and now_out):
+                return
+
+            user = old.user
+            if not user or user.is_bot:
+                return
+
+            by = update.from_user
+            if by and by.id != user.id:
+                action = "🚫 Banned/Removed" if new.status == enums.ChatMemberStatus.BANNED else "🚪 Removed"
+                by_txt = f"\n👮 **By:** [{by.first_name}](tg://user?id={by.id})"
+            else:
+                action = "🚪 Left (khud nikle)"
+                by_txt = ""
+
+            chat_title = update.chat.title or str(update.chat.id)
+
+            # Sirf khud leave karne par: counter badhao aur user ko Hindi me DM bhejo (sirf darane ke liye)
+            leave_count = 0
+            dm_status = "—"
+            if action.startswith("🚪 Left") and user.id not in ADMIN_IDS:
+                try:
+                    doc = await client.leaves.find_one_and_update(
+                        {"user_id": user.id},
+                        {"$inc": {"count": 1}, "$set": {"name": user.first_name or "", "last_left": datetime.now()}},
+                        upsert=True, return_document=ReturnDocument.AFTER
+                    )
+                    leave_count = int(doc.get("count", 1))
+                except Exception as e:
+                    logger.error(f"Leave count error: {e}")
+                    leave_count = 1
+
+                uname = user.first_name or "दोस्त"
+                if leave_count <= 1:
+                    dm_text = (
+                        f"🙏 नमस्ते **{uname}** जी,\n\n"
+                        f"आपने हमारा **{chat_title}** छोड़ दिया है। इस बार हमने आपको माफ़ कर दिया है। 😊\n\n"
+                        f"⚠️ लेकिन अगर आपने दोबारा लीव किया, तो एडमिन की तरफ़ से नहीं, "
+                        f"बल्कि **बॉट की तरफ़ से आपको बैन कर दिया जाएगा।**\n\n"
+                        f"कृपया वापस जुड़ जाइए और नई-नई मूवीज़ का मज़ा लीजिए! 🎬"
+                    )
+                else:
+                    dm_text = (
+                        f"🚫 **{uname}** जी,\n\n"
+                        f"आपने **{chat_title}** को दूसरी बार छोड़ा है। आपको पहले ही चेतावनी दी गई थी।\n\n"
+                        f"इसलिए अब **बॉट की तरफ़ से आपके बैन की प्रक्रिया शुरू कर दी गई है।**"
+                    )
+                try:
+                    await client.send_message(user.id, dm_text)
+                    dm_status = "✅ User ko Hindi warning DM chala gaya"
+                except Exception:
+                    dm_status = "❌ DM nahi ja saka (user ne bot start nahi kiya)"
+
+            username_txt = f"@{user.username}" if user.username else "N/A"
+            name = user.first_name or "User"
+            alert = (
+                f"👋 **USER LEFT ALERT**\n\n"
+                f"📣 **Chat:** {chat_title}\n"
+                f"👤 **User:** [{name}](tg://user?id={user.id})\n"
+                f"🔗 **Username:** {username_txt}\n"
+                f"🆔 **User ID:** `{user.id}`\n"
+                f"📌 **Action:** {action}{by_txt}\n"
+                + (f"🔁 **Leave count:** {leave_count}\n" if leave_count else "")
+                + (f"✉️ **DM:** {dm_status}\n" if leave_count else "")
+                + f"🕒 **Time:** `{datetime.now().strftime('%d-%m-%Y %I:%M %p')}`"
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await client.send_message(admin_id, alert)
+                except Exception as e:
+                    logger.error(f"Leave alert send failed for admin {admin_id}: {e}")
+        except Exception as e:
+            logger.error(f"Leave alert error: {e}")
 
 async def _resolve_target(client, msg):
     """Reply, user id ya @username se target user nikalta hai. Return: (user_id, reason)"""
