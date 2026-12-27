@@ -3,6 +3,7 @@ import os
 import io
 import re
 import asyncio
+import time
 import aiohttp
 import logging
 import base64
@@ -97,7 +98,8 @@ class MovieBot(Client):
                 BotCommand("ban", "User ko bot se ban karein (Admin)"),
                 BotCommand("unban", "User ko unban karein (Admin)"),
                 BotCommand("banlist", "Banned users ki list dekhein (Admin)"),
-                BotCommand("fixsize", "Purani files ka size DB me bharein (Admin)")
+                BotCommand("fixsize", "Purani files ka size DB me bharein (Admin)"),
+                BotCommand("leavecheck", "Leave alert ke liye bot admin check (Admin)")
             ])
             print("✅ Telegram Menu Commands Configured!")
         except Exception as e:
@@ -478,6 +480,22 @@ def _doc_matches(clean_q, doc):
         return True
     return False
 
+def _title_rank(q, d):
+    """0 = naam bilkul wahi (ya 'naam + sequel number'), 1 = naam se shuru, 2 = naam kahin beech me."""
+    t = clean_name(_strip_brand(d.get("title", "")))
+    t = " ".join(re.sub(r'\b(19|20)\d{2}\b', ' ', t).split())
+    if t == q or re.fullmatch(re.escape(q) + r' \d{1,2}', t):
+        return 0
+    if t.startswith(q + " "):
+        return 1
+    return 2
+
+def _rank_results(q, docs):
+    """Jis file ka naam bilkul wahi ho (King) to SIRF wahi dikhao; na ho to naam se shuru wale pehle, phir baaki."""
+    ranked = sorted(docs, key=lambda d: _title_rank(q, d))
+    exact = [d for d in ranked if _title_rank(q, d) == 0]
+    return exact if exact else ranked
+
 async def smart_db_search(client, query):
     if not query or not query.strip():
         return []
@@ -497,7 +515,7 @@ async def smart_db_search(client, query):
     if not matched:
         matched = [d for d in all_docs if _exact_match(clean_q, d)]
     if matched:
-        return matched
+        return _rank_results(clean_q, matched)
 
     # 2) Galat spelling wala fuzzy match
     matched = [d for d in all_docs if _doc_matches(clean_q, d)]
@@ -519,7 +537,7 @@ async def smart_db_search(client, query):
             if not matched:
                 matched = [d for d in all_docs if _doc_matches(clean_corrected, d)]
 
-    return matched
+    return _rank_results(clean_q, matched)
 
 async def get_shortlink(url):
     if not SHORTLINK_ENABLED: return url
@@ -732,11 +750,91 @@ async def fixsize_cmd(client, msg):
     await status.edit_text(f"✅ Ho gaya!\n📂 Scan hui files: {scanned}\n🔄 Size update hui: {updated}\n⚠️ Size baki: {left}")
 
 # ================= MEMBER LEAVE ALERT =================
-# Search Group / Main Channel se koi user nikle (khud leave kare ya remove/ban ho) to admins ko alert
+# Search Group / Main Channel se koi user nikle to admins ko alert + user ko Hindi warning DM
 LEAVE_WATCH_CHATS = [c for c in (SEARCH_CHAT, FSUB_CHANNEL) if c not in (0, "0", "", None)]
+LEAVE_RECENT = {}
+
+def _leave_already_handled(user_id):
+    """Ek hi leave ke liye do tareeke (chat_member update + service message) se alert na jaye."""
+    now = time.time()
+    for k in [k for k, t in LEAVE_RECENT.items() if now - t > 60]:
+        LEAVE_RECENT.pop(k, None)
+    if user_id in LEAVE_RECENT:
+        return True
+    LEAVE_RECENT[user_id] = now
+    return False
+
+async def process_leave(client, user, chat_title, by_user=None, banned=False):
+    if not user or user.is_bot or _leave_already_handled(user.id):
+        return
+
+    if by_user and by_user.id != user.id:
+        action = "🚫 Banned/Removed" if banned else "🚪 Removed"
+        by_txt = f"\n👮 **By:** [{by_user.first_name}](tg://user?id={by_user.id})"
+        self_left = False
+    else:
+        action = "🚪 Left (khud nikle)"
+        by_txt = ""
+        self_left = True
+
+    # Sirf khud leave karne par: counter badhao aur user ko Hindi me DM bhejo (sirf darane ke liye)
+    leave_count = 0
+    dm_status = "—"
+    if self_left and user.id not in ADMIN_IDS:
+        try:
+            doc = await client.leaves.find_one_and_update(
+                {"user_id": user.id},
+                {"$inc": {"count": 1}, "$set": {"name": user.first_name or "", "last_left": datetime.now()}},
+                upsert=True, return_document=ReturnDocument.AFTER
+            )
+            leave_count = int(doc.get("count", 1))
+        except Exception as e:
+            logger.error(f"Leave count error: {e}")
+            leave_count = 1
+
+        uname = user.first_name or "दोस्त"
+        if leave_count <= 1:
+            dm_text = (
+                f"🙏 नमस्ते **{uname}** जी,\n\n"
+                f"आपने हमारा **{chat_title}** छोड़ दिया है। इस बार हमने आपको माफ़ कर दिया है। 😊\n\n"
+                f"⚠️ लेकिन अगर आपने दोबारा लीव किया, तो एडमिन की तरफ़ से नहीं, "
+                f"बल्कि **बॉट की तरफ़ से आपको बैन कर दिया जाएगा।**\n\n"
+                f"कृपया वापस जुड़ जाइए और नई-नई मूवीज़ का मज़ा लीजिए! 🎬"
+            )
+        else:
+            dm_text = (
+                f"🚫 **{uname}** जी,\n\n"
+                f"आपने **{chat_title}** को दूसरी बार छोड़ा है। आपको पहले ही चेतावनी दी गई थी।\n\n"
+                f"इसलिए अब **बॉट की तरफ़ से आपके बैन की प्रक्रिया शुरू कर दी गई है।**"
+            )
+        try:
+            await client.send_message(user.id, dm_text)
+            dm_status = "✅ User ko Hindi warning DM chala gaya"
+        except Exception:
+            dm_status = "❌ DM nahi ja saka (user ne bot start nahi kiya)"
+
+    username_txt = f"@{user.username}" if user.username else "N/A"
+    name = user.first_name or "User"
+    alert = (
+        f"👋 **USER LEFT ALERT**\n\n"
+        f"📣 **Chat:** {chat_title}\n"
+        f"👤 **User:** [{name}](tg://user?id={user.id})\n"
+        f"🔗 **Username:** {username_txt}\n"
+        f"🆔 **User ID:** `{user.id}`\n"
+        f"📌 **Action:** {action}{by_txt}\n"
+        + (f"🔁 **Leave count:** {leave_count}\n" if leave_count else "")
+        + (f"✉️ **DM:** {dm_status}\n" if leave_count else "")
+        + f"🕒 **Time:** `{datetime.now().strftime('%d-%m-%Y %I:%M %p')}`"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await client.send_message(admin_id, alert)
+        except Exception as e:
+            logger.error(f"Leave alert send failed for admin {admin_id}: {e}")
 
 if LEAVE_WATCH_CHATS:
-    @app.on_chat_member_updated(filters.chat(LEAVE_WATCH_CHATS))
+    # Tareeka 1: Telegram ka chat_member update (channel + supergroup, bot admin ho tab)
+    @app.on_chat_member_updated(filters.chat(LEAVE_WATCH_CHATS), group=6)
     async def member_left_alert(client, update):
         try:
             old, new = update.old_chat_member, update.new_chat_member
@@ -749,77 +847,39 @@ if LEAVE_WATCH_CHATS:
             now_out = new.status in (enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED)
             if not (was_in and now_out):
                 return
-
-            user = old.user
-            if not user or user.is_bot:
-                return
-
-            by = update.from_user
-            if by and by.id != user.id:
-                action = "🚫 Banned/Removed" if new.status == enums.ChatMemberStatus.BANNED else "🚪 Removed"
-                by_txt = f"\n👮 **By:** [{by.first_name}](tg://user?id={by.id})"
-            else:
-                action = "🚪 Left (khud nikle)"
-                by_txt = ""
-
-            chat_title = update.chat.title or str(update.chat.id)
-
-            # Sirf khud leave karne par: counter badhao aur user ko Hindi me DM bhejo (sirf darane ke liye)
-            leave_count = 0
-            dm_status = "—"
-            if action.startswith("🚪 Left") and user.id not in ADMIN_IDS:
-                try:
-                    doc = await client.leaves.find_one_and_update(
-                        {"user_id": user.id},
-                        {"$inc": {"count": 1}, "$set": {"name": user.first_name or "", "last_left": datetime.now()}},
-                        upsert=True, return_document=ReturnDocument.AFTER
-                    )
-                    leave_count = int(doc.get("count", 1))
-                except Exception as e:
-                    logger.error(f"Leave count error: {e}")
-                    leave_count = 1
-
-                uname = user.first_name or "दोस्त"
-                if leave_count <= 1:
-                    dm_text = (
-                        f"🙏 नमस्ते **{uname}** जी,\n\n"
-                        f"आपने हमारा **{chat_title}** छोड़ दिया है। इस बार हमने आपको माफ़ कर दिया है। 😊\n\n"
-                        f"⚠️ लेकिन अगर आपने दोबारा लीव किया, तो एडमिन की तरफ़ से नहीं, "
-                        f"बल्कि **बॉट की तरफ़ से आपको बैन कर दिया जाएगा।**\n\n"
-                        f"कृपया वापस जुड़ जाइए और नई-नई मूवीज़ का मज़ा लीजिए! 🎬"
-                    )
-                else:
-                    dm_text = (
-                        f"🚫 **{uname}** जी,\n\n"
-                        f"आपने **{chat_title}** को दूसरी बार छोड़ा है। आपको पहले ही चेतावनी दी गई थी।\n\n"
-                        f"इसलिए अब **बॉट की तरफ़ से आपके बैन की प्रक्रिया शुरू कर दी गई है।**"
-                    )
-                try:
-                    await client.send_message(user.id, dm_text)
-                    dm_status = "✅ User ko Hindi warning DM chala gaya"
-                except Exception:
-                    dm_status = "❌ DM nahi ja saka (user ne bot start nahi kiya)"
-
-            username_txt = f"@{user.username}" if user.username else "N/A"
-            name = user.first_name or "User"
-            alert = (
-                f"👋 **USER LEFT ALERT**\n\n"
-                f"📣 **Chat:** {chat_title}\n"
-                f"👤 **User:** [{name}](tg://user?id={user.id})\n"
-                f"🔗 **Username:** {username_txt}\n"
-                f"🆔 **User ID:** `{user.id}`\n"
-                f"📌 **Action:** {action}{by_txt}\n"
-                + (f"🔁 **Leave count:** {leave_count}\n" if leave_count else "")
-                + (f"✉️ **DM:** {dm_status}\n" if leave_count else "")
-                + f"🕒 **Time:** `{datetime.now().strftime('%d-%m-%Y %I:%M %p')}`"
+            await process_leave(
+                client, old.user, update.chat.title or str(update.chat.id),
+                by_user=update.from_user, banned=(new.status == enums.ChatMemberStatus.BANNED)
             )
-            for admin_id in ADMIN_IDS:
-                try:
-                    await client.send_message(admin_id, alert)
-                except Exception as e:
-                    logger.error(f"Leave alert send failed for admin {admin_id}: {e}")
         except Exception as e:
             logger.error(f"Leave alert error: {e}")
+
+    # Tareeka 2: group ka "X left the group" service message (backup, agar update na aaye)
+    @app.on_message(filters.chat(LEAVE_WATCH_CHATS) & filters.left_chat_member, group=7)
+    async def member_left_service(client, msg):
+        try:
+            await process_leave(client, msg.left_chat_member, msg.chat.title or str(msg.chat.id), by_user=msg.from_user)
+        except Exception as e:
+            logger.error(f"Leave service msg error: {e}")
+
+@app.on_message(filters.command("leavecheck") & filters.user(ADMIN_IDS))
+async def leavecheck_cmd(client, msg):
+    """Check karta hai ki bot Search Group / Channel me admin hai ya nahi (leave alert ke liye zaroori)."""
+    if not LEAVE_WATCH_CHATS:
+        return await msg.reply("❌ SEARCH_CHAT / FSUB_CHANNEL set nahi hai.")
+    lines = ["🔎 **Leave Alert Check**\n"]
+    for c in LEAVE_WATCH_CHATS:
+        try:
+            chat = await client.get_chat(c)
+            me = await client.get_chat_member(c, "me")
+            st = me.status.name
+            ok = st in ("ADMINISTRATOR", "OWNER")
+            lines.append(f"{'✅' if ok else '❌'} **{chat.title}** ({chat.type.name.title()}) - Bot: `{st}`")
+            if not ok:
+                lines.append("   ↳ Bot ko is chat me **admin** banao.")
+        except Exception as e:
+            lines.append(f"❌ `{c}` - `{e}`")
+    await msg.reply("\n".join(lines))
 
 async def _resolve_target(client, msg):
     """Reply, user id ya @username se target user nikalta hai. Return: (user_id, reason)"""
@@ -1345,6 +1405,9 @@ async def add_to_db(client, msg):
     search_title = re.sub(quality_pattern, '', search_title).strip()
     if not search_title:
         search_title = clean_text.strip()
+
+    # "King (2026)" jaise naam se "King (" na bane: bache hue bracket/symbol hata do
+    search_title = search_title.strip(" ([{-_.:|,") or search_title.strip()
 
     # Same movie ki 480p/720p/1080p ek saath aayein to lock se sirf PEHLI file ko poster milega.
     # Database se movie delete karke dobara add karoge to count 0 hoga, isliye poster dobara milega.
